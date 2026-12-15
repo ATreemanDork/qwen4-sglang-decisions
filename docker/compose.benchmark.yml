@@ -1,0 +1,70 @@
+# The EXACT launch the published numbers were measured with (one server, one GPU). It is a record, not a starting point:
+# it assumes an NVIDIA CDI device, DFLASH speculative decoding with a draft model, a 524,288-token context, PLE embedding
+# offload and FlashInfer linear-attention backends, and it serves the model under the old alias `Qwen3`, which the
+# benchmark scripts send. To just get the decisions endpoint running, use compose.yml next to this file instead.
+# Copy .env.example to .env, fill it in, then: docker compose --env-file .env -f compose.benchmark.yml up -d
+# Differences from the original deployment: the external network and registry names are removed, and the
+# token is only a ${VARIABLE} reference. Nothing else was changed, including the duplicated --mem-fraction-static.
+name: sglang-qwen4-35b-a3b
+services:
+  sglang-qwen4-35b-a3b:
+    image: ${IMAGE}                       # an image built from docker/Dockerfile in this repo
+    cap_add:
+      - SYS_NICE
+    container_name: sglang-qwen4-35b-a3b
+    entrypoint: sglang
+    command: >
+      serve
+      --model-path ${MODEL}
+      --served-model-name Qwen3
+      --trust-remote-code
+      --tp 1
+      --mem-fraction-static .85
+      --qsa-indexer-dtype fp8_e4m3
+      --linear-attn-prefill-backend flashinfer
+      --linear-attn-decode-backend flashinfer
+      --mamba-ssm-dtype bfloat16
+      --ple-offload-embedding
+      --mem-fraction-static 0.85
+      --chunked-prefill-size 2048
+      --context-length 524288
+      --reasoning-parser auto
+      --tool-call-parser auto
+      --max-running-requests 16
+      --speculative-algorithm DFLASH
+      --speculative-draft-model-path ${DFLASH_MODEL}
+      --speculative-dflash-block-size 4
+      --speculative-draft-kv-cache-dtype bf16
+      --speculative-use-block-verification
+      --enable-metrics
+      --host 0.0.0.0
+      --port 8000
+    devices:
+      - nvidia.com/gpu=${ASSIGNED_GPU}    # one GPU, through the NVIDIA CDI spec
+    shm_size: 32g
+    ipc: host
+    environment:
+      - HUGGING_FACE_HUB_TOKEN=${HUGGING_FACE_HUB_TOKEN}
+      - HF_HOME=/root/.cache/huggingface
+      - SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1   # needed for --context-length 524288
+    ports:
+      - ${PORT_PORT_HOST}:8000
+    volumes:
+      - ${PATH_MODEL_STORAGE}:/root/.cache
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8000/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 420s
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
+      memlock:
+        soft: -1
+        hard: -1
+      stack:
+        soft: 67108864
+        hard: 67108864
+    restart: "no"

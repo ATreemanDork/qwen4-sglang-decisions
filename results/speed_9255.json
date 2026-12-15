@@ -1,0 +1,96 @@
+{
+ "prefill": [
+  {
+   "prompt_tokens": 1144.3333333333333,
+   "ttft_s": 0.08131486596539617,
+   "tok_per_s": 14072.867485513761,
+   "cached": [
+    null,
+    null,
+    null
+   ]
+  },
+  {
+   "prompt_tokens": 4461.333333333333,
+   "ttft_s": 0.24704728601500392,
+   "tok_per_s": 18058.621105687365,
+   "cached": [
+    null,
+    null,
+    null
+   ]
+  },
+  {
+   "prompt_tokens": 17943.666666666668,
+   "ttft_s": 0.8593773851171136,
+   "tok_per_s": 20879.845080192976,
+   "cached": [
+    null,
+    null,
+    null
+   ]
+  },
+  {
+   "prompt_tokens": 44746,
+   "ttft_s": 2.1461723460815847,
+   "tok_per_s": 20849.21096001254,
+   "cached": [
+    null,
+    null,
+    null
+   ]
+  }
+ ],
+ "decode": [
+  {
+   "concurrency": 1,
+   "requests": 3,
+   "per_stream_tok_s_median": 201.90552329565543,
+   "per_stream_sd": 9.578802783697222,
+   "aggregate_tok_s": 193.71372581195666,
+   "ttft_p50": 0.0708204829134047,
+   "ttft_max": 0.09913892904296517,
+   "spec_accept_len": 2.031578947368421
+  },
+  {
+   "concurrency": 2,
+   "requests": 6,
+   "per_stream_tok_s_median": 180.91757526152736,
+   "per_stream_sd": 9.266669442961412,
+   "aggregate_tok_s": 336.16963770806734,
+   "ttft_p50": 0.12343082437291741,
+   "ttft_max": 0.19351423624902964,
+   "spec_accept_len": 1.9703480876665234
+  },
+  {
+   "concurrency": 4,
+   "requests": 12,
+   "per_stream_tok_s_median": 171.54289753825165,
+   "per_stream_sd": 12.448823669112729,
+   "aggregate_tok_s": 604.7815129789972,
+   "ttft_p50": 0.07869401713833213,
+   "ttft_max": 0.13817613292485476,
+   "spec_accept_len": 2.0031787584143603
+  },
+  {
+   "concurrency": 8,
+   "requests": 24,
+   "per_stream_tok_s_median": 115.31325776769866,
+   "per_stream_sd": 7.839871864981207,
+   "aggregate_tok_s": 888.034061978042,
+   "ttft_p50": 0.09849598538130522,
+   "ttft_max": 0.1410416648723185,
+   "spec_accept_len": 1.9894818518837831
+  },
+  {
+   "concurrency": 16,
+   "requests": 48,
+   "per_stream_tok_s_median": 107.739740306334,
+   "per_stream_sd": 13.474764662195666,
+   "aggregate_tok_s": 1359.4995750166609,
+   "ttft_p50": 0.18505868199281394,
+   "ttft_max": 4.008315943647176,
+   "spec_accept_len": 1.9792012620391897
+  }
+ ]
+}

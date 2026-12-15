@@ -1,0 +1,36 @@
+{
+ "binary_yes": {
+  "user": "The crate contains one green apple and no bananas.\nDoes the crate contain an apple?\nA: Yes\nB: No\nAnswer with one letter only.",
+  "labels": [
+   "A",
+   "B"
+  ],
+  "expected": "A"
+ },
+ "binary_no": {
+  "user": "The crate contains one green apple and no bananas.\nDoes the crate contain a banana?\nA: Yes\nB: No\nAnswer with one letter only.",
+  "labels": [
+   "A",
+   "B"
+  ],
+  "expected": "B"
+ },
+ "choice": {
+  "user": "A customer asks for a refund for a duplicate charge.\nWhich team should handle it?\nA: Billing\nB: Technical support\nC: Sales\nAnswer with one letter only.",
+  "labels": [
+   "A",
+   "B",
+   "C"
+  ],
+  "expected": "A"
+ },
+ "ordinal": {
+  "user": "A task required three deliverables. All three were accepted.\nHow complete was the task?\nA: None\nB: Partial\nC: Complete\nAnswer with one letter only.",
+  "labels": [
+   "A",
+   "B",
+   "C"
+  ],
+  "expected": "C"
+ }
+}

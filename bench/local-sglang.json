@@ -1,0 +1,11 @@
+{
+  "adapter": "typesafe_system_one",
+  "provider": "local-sglang",
+  "endpoint": "http://127.0.0.1:9255/v1/systemone",
+  "api_key_env": "LOCAL_SGLANG_KEY",
+  "model_id": "Qwen3",
+  "model_revision": "RadixArk/Qwen4-35B-A3B-NVFP4 + qwen4-sglang-decisions",
+  "timeout_seconds": 120,
+  "max_retries": 2,
+  "cost_basis": "provider_reported"
+}

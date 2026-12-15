@@ -1,0 +1,1321 @@
+From a0b55b34e305bbb3ce3a5756c0f9df072cb692bf Mon Sep 17 00:00:00 2001
+From: ATreemanDork <173192815+ATreemanDork@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 13:06:57 -0500
+Subject: [PATCH 2/2] decisions: read Qwen4 answer labels after the bold marker and
+ return label_mass
+
+Qwen4 often opens its answer with the bold marker (`**`, one ordinary token), so
+scoring the label tokens at the first answer position loses that probability:
+about a fifth of the first-token mass on yes/no and choice questions.
+
+Read every question's labels once, at the position after the marker, with one
+score call per decision. The marker is appended to the prompt ids and reported
+as `answer_prefix_token_ids`, so a caller can replay the same read through
+/v1/score.
+
+- Disjoint spellings of one answer (yes, Yes, YES, with and without a leading
+  space; optional spaced variants of choice labels, score labels stay bare) are
+  combined with a log-sum-exp, then a temperature softmax over the options.
+- `label_mass` is the probability mass on the labels at the scored position. It
+  is returned with the answer and low-mass answers are no longer refused; the
+  consumer decides what mass is too low.
+- `DecisionAnswer` gains `label_token_groups` and `answer_prefix_token_ids`.
+- /v1/systemone applies the same yes/no combination.
+- Image inputs go through the native encoder's one placeholder id per image.
+- The startup warning names the precondition that kept the native path off.
+- Tests: real-tokenizer cases for each of the above.
+---
+ .../sglang/srt/entrypoints/openai/protocol.py |   6 +-
+ .../entrypoints/openai/serving_decisions.py   | 281 ++++++-
+ .../srt/entrypoints/systemone/serving.py      |   3 +
+ .../openai/test_serving_decisions.py          | 725 +++++++++++++++++-
+ 4 files changed, 963 insertions(+), 52 deletions(-)
+
+diff --git a/python/sglang/srt/entrypoints/openai/protocol.py b/python/sglang/srt/entrypoints/openai/protocol.py
+index bd0d7df327..490eb80e32 100644
+--- a/python/sglang/srt/entrypoints/openai/protocol.py
++++ b/python/sglang/srt/entrypoints/openai/protocol.py
+@@ -1878,9 +1878,13 @@ class DecisionAnswer(BaseModel):
+     label_mass: float
+     choice: Optional[str] = None
+     score: Optional[float] = None
+-    # The exact /v1/score inputs, with return_prompt_token_ids.
++    # The prompt ids and every scored label id. For native Qwen4 the labels are read
++    # after answer_prefix_token_ids, so replay prompt_token_ids + answer_prefix_token_ids
++    # through /v1/score with label_token_ids; label_token_groups maps options to ids.
+     prompt_token_ids: Optional[List[int]] = None
+     label_token_ids: Optional[List[int]] = None
++    label_token_groups: Optional[Dict[str, List[int]]] = None
++    answer_prefix_token_ids: Optional[List[int]] = None
+ 
+ 
+ class DecisionResponse(BaseModel):
+diff --git a/python/sglang/srt/entrypoints/openai/serving_decisions.py b/python/sglang/srt/entrypoints/openai/serving_decisions.py
+index f7fb645e6c..08552bdde4 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_decisions.py
++++ b/python/sglang/srt/entrypoints/openai/serving_decisions.py
+@@ -29,6 +29,7 @@ from sglang.srt.entrypoints.openai.serving_chat import (
+     _QWEN4_REASONING_EFFORTS,
+ )
+ from sglang.srt.entrypoints.systemone.nemotron_decision import create_decision_encoder
++from sglang.srt.managers.tokenizer_manager_score_mixin import ScoreResult
+ from sglang.srt.multimodal.media_io import ImageData
+ from sglang.srt.parser.jinja_template_utils import process_content_for_template_format
+ from sglang.srt.parser.reasoning_parser import ReasoningParser
+@@ -43,6 +44,15 @@ logger = logging.getLogger(__name__)
+ 
+ EncodedQuestion = Tuple[List[int], List[int], List[ImageData]]
+ 
++
++class NativeQwen4LabelIds(list):
++    """Scored token ids with per-option indices for optional spaced variants."""
++
++    def __init__(self, ids: List[int], groups: List[List[int]]):
++        super().__init__(ids)
++        self.groups = groups
++
++
+ # Version of the server-owned prompt wording and answer labels.
+ # Any change to a rendering /v1/decisions can produce needs a new version.
+ PROMPT_FORMAT_VERSION = 1
+@@ -56,7 +66,33 @@ _PARSER_TOGGLE_MODES = (
+ )
+ # Answer text of a finished reply, rendered only to see what precedes an answer.
+ _REPLY_SENTINEL = "DECISION_ANSWER"
++# The one placeholder id Qwen4's own encoder emits per image; the processor expands it.
++_QWEN4_IMAGE_PAD = "<|image_pad|>"
+ _UNSET = object()
++# Qwen4 often emits Title Case instead of lowercase yes/no. Score these
++# one-token spellings in a single pass, mapped to the two canonical answers.
++_QWEN4_YES_NO_FAMILIES = (
++    ("yes", "Yes", "YES", " yes", " Yes", " YES"),
++    ("no", "No", "NO", " no", " No", " NO"),
++)
++
++
++def _qwen4_family_probabilities(probabilities: List[float], groups: int) -> List[float]:
++    """Combine a scorer softmax across answer variants, with no second softmax."""
++    if groups != 2 or len(probabilities) != sum(map(len, _QWEN4_YES_NO_FAMILIES)):
++        raise ValueError("the Qwen4 answer family has the wrong number of scores")
++    if any(not math.isfinite(p) or p < 0 for p in probabilities):
++        raise ValueError("the Qwen4 answer family contains invalid probabilities")
++    split = len(_QWEN4_YES_NO_FAMILIES[0])
++    return [math.fsum(probabilities[:split]), math.fsum(probabilities[split:])]
++
++
++def _logsumexp(values: List[float]) -> float:
++    """log(sum(exp(v))) over disjoint spellings of one answer."""
++    high = max(values)
++    if high == -math.inf:
++        return -math.inf
++    return high + math.log(math.fsum(math.exp(v - high) for v in values))
+ 
+ 
+ class QuestionView(msgspec.Struct, frozen=True):
+@@ -148,13 +184,26 @@ class OpenAIServingDecisions(OpenAIServingBase):
+         self.native_qwen4_ids = False
+         self.native_qwen4_think_ids: Optional[Tuple[int, int]] = None
+         self.native_qwen4_control_ids: Set[int] = set()
++        self.native_qwen4_bold_id: Optional[int] = None
++        self.native_qwen4_image_pad_id: Optional[int] = None
++        self.native_qwen4_yesno_ids: List[int] = []
+         self._init_native_qwen4(chat_serving)
+ 
++    def _native_qwen4_off(self, reason: str) -> None:
++        """Say why the native path stayed off, so the old refusal is not a mystery."""
++        logger.warning(
++            "Native Qwen4 decisions are off for %s: %s. Requests keep getting the "
++            "lossy-tokenizer refusal.",
++            self.route,
++            reason,
++        )
++
+     def _init_native_qwen4(self, chat_serving: OpenAIServingChat) -> None:
+         """Enable the native Qwen4 path only when every precondition holds.
+ 
+         Anything unmet leaves the flag False, so the existing lossy-text refusal in
+-        _validate_server stays in force. The chat route's own guard is not touched.
++        _validate_server stays in force, and the first unmet precondition is logged.
++        The chat route's own guard is not touched.
+         """
+         tokenizer = self.tokenizer_manager.tokenizer
+         if not getattr(chat_serving, "is_qwen4_tokenizer", False):
+@@ -162,19 +211,27 @@ class OpenAIServingDecisions(OpenAIServingBase):
+         if tokenizer is None or not callable(
+             getattr(tokenizer, "tokenize_segment", None)
+         ):
+-            return
++            return self._native_qwen4_off("the tokenizer has no tokenize_segment()")
+         if not callable(getattr(tokenizer, "apply_chat_template", None)):
+-            return
+-        if (
+-            self.chat_encoding_spec is not None
+-            or self.template_manager.chat_template_name is not None
+-            or self.question_encoder is not None
+-            or self.decision_config is not None
+-            or self.joint_head_config is not None
+-            or self.pointer_head is not None
+-            or self.reasoning_markers is None
+-        ):
+-            return
++            return self._native_qwen4_off("the tokenizer has no apply_chat_template()")
++        unmet = [
++            reason
++            for blocked, reason in (
++                (self.chat_encoding_spec is not None, "a chat encoding spec is set"),
++                (
++                    self.template_manager.chat_template_name is not None,
++                    "a custom chat template is set",
++                ),
++                (self.question_encoder is not None, "a question encoder is set"),
++                (self.decision_config is not None, "a decision checkpoint is served"),
++                (self.joint_head_config is not None, "a joint head is served"),
++                (self.pointer_head is not None, "a pointer head is served"),
++                (self.reasoning_markers is None, "the model has no reasoning markers"),
++            )
++            if blocked
++        ]
++        if unmet:
++            return self._native_qwen4_off(", ".join(unmet))
+         # Control ids come from the tokenizer, not self.added_tokens, which is only
+         # filled for transformers tokenizers.
+         get_added_vocab = getattr(tokenizer, "get_added_vocab", None)
+@@ -191,7 +248,30 @@ class OpenAIServingDecisions(OpenAIServingBase):
+             or ids[0] == ids[1]
+             or any(i not in control_ids for i in ids)
+         ):
+-            return
++            return self._native_qwen4_off(
++                "the reasoning markers are not two distinct control tokens"
++            )
++        bold_ids = tokenizer.tokenize_segment("**", allow_special=False)
++        yesno_ids = [
++            tokenizer.tokenize_segment(label, allow_special=False)
++            for group in _QWEN4_YES_NO_FAMILIES
++            for label in group
++        ]
++        if len(bold_ids) != 1 or bold_ids[0] in control_ids:
++            return self._native_qwen4_off("the bold marker is not one ordinary token")
++        if (
++            any(len(value) != 1 or value[0] in control_ids for value in yesno_ids)
++            or len({value[0] for value in yesno_ids}) != len(yesno_ids)
++            or bold_ids[0] in {value[0] for value in yesno_ids}
++        ):
++            return self._native_qwen4_off(
++                "a yes/no spelling is not one distinct ordinary token"
++            )
++        self.native_qwen4_bold_id = bold_ids[0]
++        self.native_qwen4_yesno_ids = [value[0] for value in yesno_ids]
++        pad_id = tokenizer.convert_tokens_to_ids(_QWEN4_IMAGE_PAD)
++        if isinstance(pad_id, int) and pad_id in control_ids:
++            self.native_qwen4_image_pad_id = pad_id
+         self.native_qwen4_ids = True
+         self.native_qwen4_think_ids = ids
+         self.native_qwen4_control_ids = control_ids
+@@ -287,17 +367,20 @@ class OpenAIServingDecisions(OpenAIServingBase):
+     ) -> Optional[str]:
+         if not images:
+             return None
+-        if self.native_qwen4_ids:
+-            # Text only: image placeholders would need the lossy decode+retokenize path.
+-            return (
+-                f"{self.route} does not support images with the native Qwen4 tokenizer"
+-            )
+         if not self.tokenizer_manager.model_config.is_multimodal:
+             return (
+                 f"{self.route} images require a model served with multimodal "
+                 "input, and some vision models need --enable-multimodal"
+             )
+-        if self.template_manager.jinja_template_content_format != "openai":
++        if self.native_qwen4_ids and self.native_qwen4_image_pad_id is None:
++            return (
++                f"{self.route} images need the Qwen4 image placeholder token, which "
++                "this tokenizer does not define"
++            )
++        if (
++            not self.native_qwen4_ids
++            and self.template_manager.jinja_template_content_format != "openai"
++        ):
+             return f"{self.route} images require a chat template accepting image parts"
+         if self.tokenizer_manager.allow_auto_truncate:
+             return (
+@@ -406,13 +489,7 @@ class OpenAIServingDecisions(OpenAIServingBase):
+         system: Optional[str] = None,
+     ) -> EncodedQuestion:
+         if self.native_qwen4_ids:
+-            # Fail closed: this branch is text only. _validate_images already refuses
+-            # images, and this guards any caller that reaches the encoder directly.
+-            if images:
+-                raise ValueError(
+-                    "images are not supported with the native Qwen4 tokenizer"
+-                )
+-            return self._encode_question_native_qwen4(content, labels, system)
++            return self._encode_question_native_qwen4(content, labels, system, images)
+         tokenizer = self.tokenizer_manager.tokenizer
+         image_data = []
+         message_content = content
+@@ -508,6 +585,7 @@ class OpenAIServingDecisions(OpenAIServingBase):
+         content: str,
+         labels: List[str],
+         system: Optional[str] = None,
++        images: Optional[List[ChatCompletionMessageContentImageURL]] = None,
+     ) -> EncodedQuestion:
+         """Prompt and label ids from the native Qwen4 encoder, with no text round trip.
+ 
+@@ -517,7 +595,31 @@ class OpenAIServingDecisions(OpenAIServingBase):
+         """
+         tokenizer = self.tokenizer_manager.tokenizer
+         messages = [] if system is None else [{"role": "system", "content": system}]
+-        messages.append({"role": "user", "content": content})
++        image_data: List[ImageData] = []
++        if images:
++            # The encoder emits one placeholder id per image part; the multimodal
++            # processor expands it later. The input text stays text, so it cannot
++            # forge a placeholder.
++            user = process_content_for_template_format(
++                {
++                    "role": "user",
++                    "content": [
++                        *(
++                            {"type": "image_url", "image_url": image.model_dump()}
++                            for image in images
++                        ),
++                        {"type": "text", "text": content},
++                    ],
++                },
++                "openai",
++                image_data,
++                [],
++                [],
++                [],
++            )
++            messages.append(user)
++        else:
++            messages.append({"role": "user", "content": content})
+         try:
+             prompt_ids = tokenizer.apply_chat_template(
+                 messages,
+@@ -545,6 +647,11 @@ class OpenAIServingDecisions(OpenAIServingBase):
+                 "block at the answer position, so this model is not supported with "
+                 "these chat_template_kwargs"
+             )
++        if images and prompt_ids.count(self.native_qwen4_image_pad_id) != len(images):
++            raise ValueError(
++                "the chat encoder must emit exactly one placeholder per image"
++            )
++        # With images, the length counts one placeholder each, before expansion.
+         # Refuse here because --allow-auto-truncate would cut off the answer position.
+         max_req_input_len = self.tokenizer_manager.max_req_input_len
+         if len(prompt_ids) > max_req_input_len:
+@@ -553,7 +660,11 @@ class OpenAIServingDecisions(OpenAIServingBase):
+                 f"the context length on this server (at most {max_req_input_len} "
+                 "prompt tokens)"
+             )
+-        # Labels are data segments: ordinary text, never control tokens, one token each.
++        # Validate every variant just like a regular answer label: it must be
++        # one ordinary, distinct token at the native answer position.
++        yes_no = labels == ["yes", "no"]
++        if yes_no:
++            labels = [variant for group in _QWEN4_YES_NO_FAMILIES for variant in group]
+         label_ids: List[int] = []
+         for label in labels:
+             segment = tokenizer.tokenize_segment(label, allow_special=False)
+@@ -567,7 +678,21 @@ class OpenAIServingDecisions(OpenAIServingBase):
+                     "chat prompt for this tokenizer, so this model is not supported"
+                 )
+             label_ids.append(segment[0])
+-        return prompt_ids, label_ids, []
++        if not yes_no:
++            groups = [[i] for i in range(len(labels))]
++            # A spaced spelling is optional per option: Qwen4 encodes ' 0'
++            # as two tokens, while ' A' and many ' AA' pairs are one token.
++            for i, label in enumerate(labels):
++                segment = tokenizer.tokenize_segment(f" {label}", allow_special=False)
++                if (
++                    len(segment) == 1
++                    and segment[0] not in label_ids
++                    and segment[0] not in self.native_qwen4_control_ids
++                ):
++                    groups[i].append(len(label_ids))
++                    label_ids.append(segment[0])
++            label_ids = NativeQwen4LabelIds(label_ids, groups)
++        return prompt_ids, label_ids, image_data
+ 
+     def _apply_chat_template(
+         self,
+@@ -611,7 +736,11 @@ class OpenAIServingDecisions(OpenAIServingBase):
+         read_kwargs: Optional[Dict[str, Any]] = None,
+     ):
+         prompts, label_token_ids, image_data = await _encode_all(adapted_request)
+-        if self.question_encoder is None:
++        if self.native_qwen4_ids:
++            result = await self._score_qwen4_formatted_answers(
++                prompts, label_token_ids, raw_request, temperature, image_data
++            )
++        elif self.question_encoder is None:
+             result = await self.tokenizer_manager.score_prompts(
+                 prompts=prompts,
+                 label_token_ids=label_token_ids,
+@@ -633,6 +762,71 @@ class OpenAIServingDecisions(OpenAIServingBase):
+             )
+         return prompts, label_token_ids, result
+ 
++    async def _score_qwen4_formatted_answers(
++        self,
++        prompts: List[List[int]],
++        label_token_ids: List[List[int]],
++        raw_request: Request,
++        temperature: float,
++        image_data: Optional[List[List[ImageData]]] = None,
++    ) -> ScoreResult:
++        """Read every answer label right after the bold marker, in one score call.
++
++        Qwen4 often opens its answer with the bold marker and writes the label next, so
++        the scored position is the one after the marker. The marker is appended to the
++        prompt ids here and is reported as `answer_prefix_token_ids`, so a caller can
++        replay the same read through /v1/score.
++        """
++        bold_id = self.native_qwen4_bold_id
++        if not label_token_ids:
++            raise RuntimeError("no Qwen4 questions were passed to the scorer")
++        if bold_id is None:
++            raise RuntimeError("Qwen4 has no validated bold-marker token")
++        if any(
++            bold_id in label_token_ids[i]
++            or len(prompts[i]) + 1 > self.tokenizer_manager.max_req_input_len
++            for i in range(len(label_token_ids))
++        ):
++            raise ValueError(
++                "the Qwen4 formatted answer cannot fit or overlaps a label"
++            )
++        # Raw full-vocabulary logprobs: a softmax would hide how much probability
++        # the labels hold.
++        result = await self.tokenizer_manager.score_prompts(
++            prompts=[[*ids, bold_id] for ids in prompts],
++            label_token_ids=label_token_ids,
++            apply_softmax=False,
++            request=raw_request,
++            temperature=temperature,
++            return_token_logprobs=True,
++            image_data=image_data if image_data and any(image_data) else None,
++        )
++        if result.token_logprobs is None:
++            raise RuntimeError("Qwen4 scoring did not return label logprobs")
++        scores: List[List[float]] = []
++        logprobs: List[List[float]] = []
++        for ids, row in zip(label_token_ids, result.token_logprobs):
++            if isinstance(ids, NativeQwen4LabelIds):
++                groups = ids.groups
++            elif ids == self.native_qwen4_yesno_ids:
++                groups = [[k] for k in range(len(ids))]
++            else:
++                raise RuntimeError("Qwen4 formatted labels lack option groups")
++            # Sum the disjoint spellings of one option (bare and leading-space).
++            combined = [_logsumexp([row[k] for k in group]) for group in groups]
++            if all(value == -math.inf for value in combined):
++                raise RuntimeError("the Qwen4 answer labels have zero probability")
++            peak = max(combined)
++            weights = [math.exp((value - peak) / temperature) for value in combined]
++            total = math.fsum(weights)
++            scores.append([weight / total for weight in weights])
++            logprobs.append(combined)
++        return ScoreResult(
++            scores=scores,
++            token_logprobs=logprobs,
++            prompt_tokens=result.prompt_tokens,
++        )
++
+     async def _handle_non_streaming_request(
+         self,
+         adapted_request: Iterator[EncodedQuestion],
+@@ -655,6 +849,8 @@ class OpenAIServingDecisions(OpenAIServingBase):
+         answers = {}
+         for i, question in enumerate(request.questions):
+             probabilities = result.scores[i]
++            if self.native_qwen4_ids and question.type == "yes_no":
++                probabilities = _qwen4_family_probabilities(probabilities, 2)
+             if self.question_encoder is not None:
+                 probabilities = self.question_encoder.calibrate(
+                     "noul" if question.type == "yes_no" else question.type,
+@@ -671,6 +867,29 @@ class OpenAIServingDecisions(OpenAIServingBase):
+             if request.return_prompt_token_ids:
+                 answer.prompt_token_ids = prompts[i]
+                 answer.label_token_ids = label_token_ids[i]
++                if self.native_qwen4_ids and question.type == "yes_no":
++                    # Replaying through /v1/score must also add the `**` + label path.
++                    answer.answer_prefix_token_ids = (
++                        None
++                        if self.native_qwen4_bold_id is None
++                        else [self.native_qwen4_bold_id]
++                    )
++                    split = len(_QWEN4_YES_NO_FAMILIES[0])
++                    answer.label_token_groups = {
++                        "yes": label_token_ids[i][:split],
++                        "no": label_token_ids[i][split:],
++                    }
++                elif self.native_qwen4_ids:
++                    assert self.native_qwen4_bold_id is not None
++                    answer.answer_prefix_token_ids = [self.native_qwen4_bold_id]
++                    names = _decision_view(question).names
++                    ids = label_token_ids[i]
++                    if not isinstance(ids, NativeQwen4LabelIds):
++                        raise RuntimeError("Qwen4 formatted labels lack option groups")
++                    answer.label_token_groups = {
++                        name: [ids[j] for j in group]
++                        for name, group in zip(names, ids.groups)
++                    }
+             answers[question.id] = answer
+         response = DecisionResponse(
+             model=request.model,
+diff --git a/python/sglang/srt/entrypoints/systemone/serving.py b/python/sglang/srt/entrypoints/systemone/serving.py
+index 6e543fcea8..96c1283876 100644
+--- a/python/sglang/srt/entrypoints/systemone/serving.py
++++ b/python/sglang/srt/entrypoints/systemone/serving.py
+@@ -20,6 +20,7 @@ from sglang.srt.entrypoints.openai.serving_decisions import (
+     EncodedQuestion,
+     OpenAIServingDecisions,
+     QuestionView,
++    _qwen4_family_probabilities,
+     default_labels,
+     label_context,
+     label_mass,
+@@ -467,6 +468,8 @@ class SystemOneServing(OpenAIServingDecisions):
+         answers = {}
+         for i, question_id in enumerate(request.questions):
+             probabilities = result.scores[i]
++            if self.native_qwen4_ids and views[i].kind == "yes_no":
++                probabilities = _qwen4_family_probabilities(probabilities, 2)
+             if self.question_encoder is not None:
+                 probabilities = self.question_encoder.calibrate(
+                     request.questions[question_id].type,
+diff --git a/test/registered/unit/entrypoints/openai/test_serving_decisions.py b/test/registered/unit/entrypoints/openai/test_serving_decisions.py
+index 482735279a..cc05eb9165 100644
+--- a/test/registered/unit/entrypoints/openai/test_serving_decisions.py
++++ b/test/registered/unit/entrypoints/openai/test_serving_decisions.py
+@@ -4,6 +4,7 @@ import asyncio
+ import copy
+ import json
+ import math
++import os
+ import re
+ import string
+ import unittest
+@@ -15,6 +16,7 @@ from transformers import AutoTokenizer
+ from sglang.srt.entrypoints.openai import chat_encoding
+ from sglang.srt.entrypoints.openai.protocol import DecisionRequest
+ from sglang.srt.entrypoints.openai.serving_decisions import (
++    NativeQwen4LabelIds,
+     OpenAIServingDecisions,
+     _encode_labels,
+ )
+@@ -36,7 +38,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
+ register_cpu_ci(est_time=28, suite="base-a-test-cpu")
+ 
+ # Tokenizer files only, of a chat template that thinks by default.
+-TOKENIZER = "Qwen/Qwen3.5-35B-A3B"
++TOKENIZER = os.getenv("DECISIONS_TEST_TOKENIZER", "Qwen/Qwen3.5-35B-A3B")
+ 
+ 
+ def _question(kind, entries=None, question="Q"):
+@@ -78,14 +80,15 @@ def _handler(
+     serving_class=OpenAIServingDecisions,
+     qwen4=False,
+     defaults=None,
++    template_name=None,
+ ):
+     """Build the handler over the chat serving state the server builds at startup."""
+-    template = manager.tokenizer.chat_template
++    template = manager.tokenizer.chat_template or ""
+     force_reasoning, detected = detect_reasoning_pattern(template)
+     if reasoning_config is None:
+         reasoning_config = detected
+     template_manager = SimpleNamespace(
+-        chat_template_name=None,
++        chat_template_name=template_name,
+         jinja_template_content_format=detect_jinja_template_content_format(template),
+         reasoning_config=reasoning_config,
+         suggested_reasoning_parser=detect_reasoning_parser(
+@@ -577,9 +580,11 @@ class TestSystemOne(unittest.IsolatedAsyncioTestCase):
+                 requests_ = [
+                     base_request.model_copy(
+                         update={
+-                            "model": "served-model"
+-                            if adapter is None
+-                            else f"served-model:{adapter}"
++                            "model": (
++                                "served-model"
++                                if adapter is None
++                                else f"served-model:{adapter}"
++                            )
+                         }
+                     )
+                     for adapter in (None, "first", "second")
+@@ -677,10 +682,34 @@ class Qwen4Tokenizer:
+     # because the handler factory sniffs the template text.
+     chat_template = ""
+     START, END, THINK, UNTHINK = 1, 2, 3, 4
+-    WORDS = {"yes": 500, "no": 501}
++    VISION_START, VISION_END, IMAGE_PAD = 7, 8, 9
++    WORDS = {
++        "yes": 500,
++        "no": 501,
++        "Yes": 502,
++        "No": 503,
++        "YES": 504,
++        "NO": 505,
++        " yes": 506,
++        " no": 507,
++        " Yes": 508,
++        " No": 509,
++        " YES": 510,
++        " NO": 511,
++        "**": 512,
++        **{f" {chr(65 + i)}": 600 + i for i in range(26)},
++    }
+ 
+     def get_added_vocab(self):
+-        return {"<|im_start|>": 1, "<|im_end|>": 2, "<think>": 3, "</think>": 4}
++        return {
++            "<|im_start|>": 1,
++            "<|im_end|>": 2,
++            "<think>": 3,
++            "</think>": 4,
++            "<|vision_start|>": 7,
++            "<|vision_end|>": 8,
++            "<|image_pad|>": 9,
++        }
+ 
+     def get_vocab(self):
+         return self.get_added_vocab()
+@@ -704,7 +733,16 @@ class Qwen4Tokenizer:
+         ids = []
+         for message in messages:
+             ids += [self.START]
+-            ids += self.tokenize_segment(f"{message['role']}\n{message['content']}")
++            content = message["content"]
++            if isinstance(content, str):
++                ids += self.tokenize_segment(f"{message['role']}\n{content}")
++            else:
++                ids += self.tokenize_segment(f"{message['role']}\n")
++                for part in content:
++                    if part.get("type") in ("image", "image_url"):
++                        ids += [self.VISION_START, self.IMAGE_PAD, self.VISION_END]
++                    else:
++                        ids += self.tokenize_segment(part.get("text", ""))
+             ids += [self.END] + self.tokenize_segment("\n")
+         if add_generation_prompt:
+             ids += [self.START] + self.tokenize_segment("assistant\n")
+@@ -778,11 +816,495 @@ class TestNativeQwen4Decisions(unittest.TestCase):
+         request = _request("Urgent", {"q": _question("yes_no", question="Late?")})
+         self.assertIsNone(handler._validate_request(request))
+         prompts, labels = _encoded(handler, request)
+-        self.assertEqual(labels, [[500, 501]])
++        self.assertEqual(
++            labels, [[500, 502, 504, 506, 508, 510, 501, 503, 505, 507, 509, 511]]
++        )
+         self.assertEqual(
+             prompts[0][-2:], [Qwen4Tokenizer.THINK, Qwen4Tokenizer.UNTHINK]
+         )
+ 
++    def test_yes_no_scores_the_answer_family_not_rare_lowercase_only(self):
++        handler = self._handler()
++        request = _request("Urgent", {"q": _question("yes_no", question="Late?")})
++        _, label_ids = _encoded(handler, request)
++        self.assertEqual(
++            label_ids[0],
++            [500, 502, 504, 506, 508, 510, 501, 503, 505, 507, 509, 511],
++        )
++
++    def test_family_aggregation_preserves_unconditional_label_mass(self):
++        from sglang.srt.entrypoints.openai.serving_decisions import (
++            _qwen4_family_probabilities,
++        )
++
++        # The scorer softmaxes over all 12 labels; all variants of yes and no
++        # must be recombined before sending probabilities to the caller.
++        probabilities = [
++            0.01,
++            0.70,
++            0.01,
++            0.01,
++            0.01,
++            0.01,
++            0.01,
++            0.20,
++            0.01,
++            0.01,
++            0.01,
++            0.01,
++        ]
++        yes, no = _qwen4_family_probabilities(probabilities, 2)
++        self.assertAlmostEqual(yes, 0.75)
++        self.assertAlmostEqual(no, 0.25)
++
++    def test_both_public_routes_return_family_probabilities(self):
++        scores = [
++            0.01,
++            0.70,
++            0.01,
++            0.01,
++            0.01,
++            0.01,
++            0.01,
++            0.20,
++            0.01,
++            0.01,
++            0.01,
++            0.01,
++        ]
++
++        async def fake_score(**kwargs):
++            return (
++                [[1, 3, 4]],
++                [[500 + i for i in range(12)]],
++                SimpleNamespace(
++                    scores=[scores],
++                    token_logprobs=[[math.log(x) for x in scores]],
++                    prompt_tokens=4,
++                ),
++            )
++
++        for kind in ("decisions", "systemone"):
++            with self.subTest(kind=kind):
++                handler = self._handler(
++                    serving_class=(
++                        SystemOneServing
++                        if kind == "systemone"
++                        else OpenAIServingDecisions
++                    )
++                )
++                handler._score = fake_score
++                if kind == "systemone":
++                    req = _systemone_request(
++                        {"q": {"type": "noul", "instructions": "Late?"}}
++                    )
++                else:
++                    req = _request(
++                        "Urgent", {"q": _question("yes_no", question="Late?")}
++                    )
++                encoded, processed = handler._convert_to_internal_request(req)
++                resp = asyncio.run(
++                    handler._handle_non_streaming_request(encoded, processed, None)
++                )
++                answer = json.loads(resp.body)["answers"]["q"]
++                if kind == "systemone":
++                    self.assertAlmostEqual(answer["noul"], 0.75)
++                    self.assertAlmostEqual(answer["x_label_mass"], 1.0)
++                else:
++                    self.assertEqual(list(answer["probabilities"]), ["yes", "no"])
++                    self.assertAlmostEqual(answer["probabilities"]["yes"], 0.75)
++                    self.assertAlmostEqual(answer["label_mass"], 1.0)
++
++    def test_choice_is_scored_once_after_the_bold_marker(self):
++        """One score call: the prompt plus the bold marker (id 512), labels read after it.
++        Nothing is read at the position before the marker, and no label list carries the
++        marker itself."""
++        handler = self._handler()
++        request = _request(
++            "Customer needs refund",
++            {"q": _question("choice", {"Billing": None, "Sales": None})},
++        )
++        calls = []
++
++        async def fake_score_prompts(**kw):
++            calls.append(kw)
++            return SimpleNamespace(
++                token_logprobs=[[math.log(x) for x in (0.20, 0.70, 0.01, 0.02)]],
++                prompt_tokens=11,
++            )
++
++        handler.tokenizer_manager.score_prompts = fake_score_prompts
++        encoded, _ = handler._convert_to_internal_request(request)
++        prompts, ids, result = asyncio.run(handler._score(encoded, None))
++        self.assertEqual(len(calls), 1)
++        self.assertEqual(calls[0]["prompts"][0][-1], 512)
++        self.assertEqual(calls[0]["prompts"][0][:-1], prompts[0])
++        self.assertEqual(calls[0]["label_token_ids"], [[1065, 1066, 600, 601]])
++        self.assertEqual(ids, [[1065, 1066, 600, 601]])
++        # Bare and spaced spellings of one option are summed: 0.20 + 0.01, 0.70 + 0.02.
++        self.assertAlmostEqual(result.scores[0][0], 0.21 / 0.93)
++        self.assertAlmostEqual(result.scores[0][1], 0.72 / 0.93)
++        self.assertAlmostEqual(sum(math.exp(x) for x in result.token_logprobs[0]), 0.93)
++
++    def test_yes_no_is_scored_once_after_the_bold_marker_on_both_routes(self):
++        """Observed on HateCheck: the model often opens with the bold marker (id 512 here).
++        Labels are read at the position after it, in a single score call."""
++        # 6 yes spellings, then 6 no spellings (yes family first, as encoded)
++        family = [500, 502, 504, 506, 508, 510, 501, 503, 505, 507, 509, 511]
++        for serving_class in (OpenAIServingDecisions, SystemOneServing):
++            with self.subTest(route=serving_class.route):
++                handler = self._handler(serving_class=serving_class)
++                if serving_class is SystemOneServing:
++                    request = _systemone_request(
++                        {"q": {"type": "noul", "instructions": "Hateful?"}}
++                    )
++                else:
++                    request = _request("text", {"q": _question("yes_no")})
++                calls = []
++
++                async def score_prompts(**kw):
++                    calls.append(kw)
++                    row = [0.0005] * 12
++                    row[1] = 0.90  # 'Yes'
++                    row[7] = 0.02  # 'No'
++                    return SimpleNamespace(
++                        token_logprobs=[[math.log(x) for x in row]], prompt_tokens=11
++                    )
++
++                handler.tokenizer_manager.score_prompts = score_prompts
++                encoded, processed = handler._convert_to_internal_request(request)
++                response = asyncio.run(
++                    handler._handle_non_streaming_request(encoded, processed, None)
++                )
++                answer = json.loads(response.body)["answers"]["q"]
++                self.assertEqual(len(calls), 1)
++                self.assertEqual(calls[0]["prompts"][0][-1], 512)
++                self.assertEqual(calls[0]["label_token_ids"], [family])
++                mass = (
++                    answer["x_label_mass"]
++                    if serving_class is SystemOneServing
++                    else answer["label_mass"]
++                )
++                self.assertAlmostEqual(mass, 0.925, places=6)
++                yes = (
++                    answer["noul"]
++                    if serving_class is SystemOneServing
++                    else answer["probabilities"]["yes"]
++                )
++                self.assertAlmostEqual(yes, 0.9025 / 0.925, places=6)
++
++    def test_choice_spaced_and_score_bare_labels_on_both_routes(self):
++        for serving_class in (OpenAIServingDecisions, SystemOneServing):
++            for kind in ("choice", "score"):
++                with self.subTest(route=serving_class.route, kind=kind):
++                    handler = self._handler(serving_class=serving_class)
++                    labels = (
++                        ([1065, 1066, 1067], [600, 601, 602])
++                        if kind == "choice"
++                        else ([1048, 1049, 1050], [700, 701, 702])
++                    )
++                    bare, spaced = labels
++                    calls = []
++
++                    async def score_prompts(**kw):
++                        calls.append(kw)
++                        ids = kw["label_token_ids"][0]
++                        values = (
++                            {
++                                bare[0]: 0.001,
++                                bare[1]: 0.001,
++                                bare[2]: 0.230,
++                                spaced[0]: 0.001,
++                                spaced[1]: 0.001,
++                                spaced[2]: 0.715,
++                                512: 0.046,
++                            }
++                            if kind == "choice"
++                            else {
++                                bare[0]: 0.01,
++                                bare[1]: 0.01,
++                                bare[2]: 0.95,
++                                512: 0.03,
++                            }
++                        )
++                        row = [math.log(values.get(i, 0.001)) for i in ids]
++                        return SimpleNamespace(token_logprobs=[row], prompt_tokens=10)
++
++                    handler.tokenizer_manager.score_prompts = score_prompts
++                    if serving_class is SystemOneServing:
++                        criteria = (
++                            {"None": None, "Some": None, "All": None}
++                            if kind == "choice"
++                            else ["None", "Some", "All"]
++                        )
++                        req = _systemone_request(
++                            {
++                                "q": {
++                                    "type": kind,
++                                    "instructions": "How complete?",
++                                    "criteria": criteria,
++                                }
++                            }
++                        )
++                    else:
++                        question = _question(
++                            kind,
++                            (
++                                {"None": None, "Some": None, "All": None}
++                                if kind == "choice"
++                                else ["None", "Some", "All"]
++                            ),
++                        )
++                        req = _request(
++                            "All four required checks passed",
++                            {"q": question},
++                            return_prompt_token_ids=True,
++                        )
++                    encoded, processed = handler._convert_to_internal_request(req)
++                    response = asyncio.run(
++                        handler._handle_non_streaming_request(encoded, processed, None)
++                    )
++                    answer = json.loads(response.body)["answers"]["q"]
++                    self.assertEqual(len(calls), 1)
++                    scored = [*bare, *spaced] if kind == "choice" else bare
++                    self.assertEqual(calls[0]["prompts"][0][-1], 512)
++                    self.assertEqual(calls[0]["label_token_ids"], [scored])
++                    mass = (
++                        answer["x_label_mass"]
++                        if serving_class is SystemOneServing
++                        else answer["label_mass"]
++                    )
++                    self.assertGreater(mass, 0.9)
++                    self.assertLessEqual(mass, 1.0)
++                    self.assertAlmostEqual(sum(answer["probabilities"].values()), 1.0)
++                    if kind == "choice":
++                        self.assertEqual(answer[kind], "All")
++                    else:
++                        self.assertGreater(answer[kind], 1.9)
++                    self.assertEqual(len(answer["probabilities"]), 3)
++                    if serving_class is OpenAIServingDecisions:
++                        self.assertEqual(answer["label_token_ids"], scored)
++                        self.assertEqual(
++                            answer["label_token_groups"],
++                            {
++                                name: ([a, b] if kind == "choice" else [a])
++                                for name, a, b in zip(
++                                    (
++                                        ("None", "Some", "All")
++                                        if kind == "choice"
++                                        else ("0", "1", "2")
++                                    ),
++                                    bare,
++                                    spaced,
++                                )
++                            },
++                        )
++
++    def test_invalid_spaced_variants_are_omitted_not_duplicated(self):
++        for tokenizer in (
++            Qwen4Tokenizer(),
++            type(
++                "DuplicateSpace",
++                (Qwen4Tokenizer,),
++                {
++                    "tokenize_segment": lambda self, text, allow_special=False: (
++                        [1065]
++                        if text == " A"
++                        else Qwen4Tokenizer.tokenize_segment(self, text, allow_special)
++                    )
++                },
++            )(),
++        ):
++            with self.subTest(tokenizer=type(tokenizer).__name__):
++                if type(tokenizer) is Qwen4Tokenizer:
++                    tokenizer.WORDS = {
++                        k: v for k, v in tokenizer.WORDS.items() if k != " A"
++                    }
++                handler = self._handler(tokenizer=tokenizer)
++                _, ids, _ = handler._encode_question("x", ["A", "B"], {}, [])
++                self.assertEqual(ids, [1065, 1066, 601])
++                self.assertEqual(ids.groups, [[0], [1, 2]])
++
++    def test_formatted_answers_report_low_mass_instead_of_refusing_on_both_routes(self):
++        """The server returns the answer and its label mass; the consumer decides."""
++        for serving_class in (OpenAIServingDecisions, SystemOneServing):
++            with self.subTest(route=serving_class.route):
++                handler = self._handler(serving_class=serving_class)
++
++                async def score_prompts(**kw):
++                    ids = kw["label_token_ids"][0]
++                    return SimpleNamespace(
++                        token_logprobs=[[math.log(0.01)] * len(ids)],
++                        prompt_tokens=10,
++                    )
++
++                handler.tokenizer_manager.score_prompts = score_prompts
++                request = (
++                    _systemone_request(
++                        {"q": {"type": "choice", "criteria": {"a": None, "b": None}}}
++                    )
++                    if serving_class is SystemOneServing
++                    else _request(
++                        "x", {"q": _question("choice", {"a": None, "b": None})}
++                    )
++                )
++                encoded, processed = handler._convert_to_internal_request(request)
++                response = asyncio.run(
++                    handler._handle_non_streaming_request(encoded, processed, None)
++                )
++                answer = json.loads(response.body)["answers"]["q"]
++                mass = (
++                    answer["x_label_mass"]
++                    if serving_class is SystemOneServing
++                    else answer["label_mass"]
++                )
++                self.assertLess(mass, 0.5)
++                self.assertGreater(mass, 0.0)
++                self.assertAlmostEqual(sum(answer["probabilities"].values()), 1.0)
++
++    def test_real_tokenizer_score_and_255_choice_native(self):
++        path = os.getenv("QWEN4_TOKENIZER_PATH")
++        if not path:
++            self.skipTest("QWEN4_TOKENIZER_PATH not supplied")
++        tokenizer = AutoTokenizer.from_pretrained(
++            path, local_files_only=True, trust_remote_code=True
++        )
++        self.assertEqual(tokenizer.tokenize_segment("0", allow_special=False), [15])
++        self.assertEqual(
++            tokenizer.tokenize_segment(" 0", allow_special=False), [220, 15]
++        )
++        for serving_class in (OpenAIServingDecisions, SystemOneServing):
++            with self.subTest(route=serving_class.route):
++                handler = self._handler(
++                    tokenizer=tokenizer, serving_class=serving_class
++                )
++                self.assertTrue(handler.native_qwen4_ids)
++                request = (
++                    _systemone_request(
++                        {"q": {"type": "score", "criteria": ["None", "All"]}}
++                    )
++                    if serving_class is SystemOneServing
++                    else _request("x", {"q": _question("score", ["None", "All"])})
++                )
++                _, ids = _encoded(handler, request)
++                self.assertEqual(ids, [[15, 16]])
++        handler = self._handler(tokenizer=tokenizer, serving_class=SystemOneServing)
++        request = _systemone_request(
++            {
++                "q": {
++                    "type": "choice",
++                    "criteria": {f"item{i}": None for i in range(255)},
++                }
++            }
++        )
++        _, ids = _encoded(handler, request)
++        self.assertGreaterEqual(len(ids[0]), 255)
++        self.assertEqual(len(set(ids[0])), len(ids[0]))
++        self.assertEqual(
++            ids[0][0], tokenizer.tokenize_segment("AA", allow_special=False)[0]
++        )
++        groups = list(handler._convert_to_internal_request(request)[0])[0][1].groups
++        self.assertEqual(len(groups), 255)
++        self.assertTrue(any(len(group) == 1 for group in groups))
++        self.assertTrue(any(len(group) == 2 for group in groups))
++
++        async def score_prompts(**kw):
++            selected = ids[0][groups[-1][0]]
++            rows = [
++                [math.log(0.8 if token == selected else 1e-9) for token in row]
++                for row in kw["label_token_ids"]
++            ]
++            return SimpleNamespace(token_logprobs=rows, prompt_tokens=10)
++
++        handler.tokenizer_manager.score_prompts = score_prompts
++        encoded, processed = handler._convert_to_internal_request(request)
++        response = asyncio.run(
++            handler._handle_non_streaming_request(encoded, processed, None)
++        )
++        answer = json.loads(response.body)["answers"]["q"]
++        self.assertEqual(answer["choice"], "item254")
++        self.assertEqual(len(answer["probabilities"]), 255)
++        self.assertGreater(answer["x_label_mass"], 0.5)
++
++    def test_native_routes_return_confident_answer_together_with_minor_label_mass(self):
++        """A split that looks confident but rests on 1.1% of the probability must be
++        visible: the answer comes back with its true label mass, not a refusal."""
++
++        async def fake_score(**kwargs):
++            return (
++                [[1, 3, 4]],
++                [[500 + i for i in range(12)]],
++                SimpleNamespace(
++                    scores=[[0.99 / 6] * 6 + [0.01 / 6] * 6],
++                    token_logprobs=[
++                        [math.log(0.01 / 6)] * 6 + [math.log(0.001 / 6)] * 6
++                    ],
++                    prompt_tokens=4,
++                ),
++            )
++
++        for serving_class in (OpenAIServingDecisions, SystemOneServing):
++            with self.subTest(route=serving_class.route):
++                handler = self._handler(serving_class=serving_class)
++                handler._score = fake_score
++                request = (
++                    _systemone_request({"q": {"type": "noul", "instructions": "Late?"}})
++                    if serving_class is SystemOneServing
++                    else _request(
++                        "Urgent", {"q": _question("yes_no", question="Late?")}
++                    )
++                )
++                encoded, processed = handler._convert_to_internal_request(request)
++                response = asyncio.run(
++                    handler._handle_non_streaming_request(encoded, processed, None)
++                )
++                answer = json.loads(response.body)["answers"]["q"]
++                mass = (
++                    answer["x_label_mass"]
++                    if serving_class is SystemOneServing
++                    else answer["label_mass"]
++                )
++                self.assertAlmostEqual(mass, 0.011, places=6)
++
++    def test_token_id_debug_response_explains_family_and_formatting_paths(self):
++        handler = self._handler()
++
++        async def fake_score(**kwargs):
++            return (
++                [[1, 3, 4], [1, 3, 4]],
++                [
++                    list(range(500, 512)),
++                    NativeQwen4LabelIds([1065, 1066, 600, 601], [[0, 2], [1, 3]]),
++                ],
++                SimpleNamespace(
++                    scores=[[1 / 12] * 12, [0.75, 0.25]],
++                    token_logprobs=[
++                        [math.log(1 / 12)] * 12,
++                        [math.log(0.75), math.log(0.25)],
++                    ],
++                    prompt_tokens=8,
++                ),
++            )
++
++        handler._score = fake_score
++        req = _request(
++            "Urgent",
++            {
++                "n": _question("yes_no"),
++                "c": _question("choice", {"Billing": None, "Sales": None}),
++            },
++            return_prompt_token_ids=True,
++        )
++        encoded, processed = handler._convert_to_internal_request(req)
++        answers = json.loads(
++            asyncio.run(
++                handler._handle_non_streaming_request(encoded, processed, None)
++            ).body
++        )["answers"]
++        self.assertEqual(len(answers["n"]["label_token_groups"]["yes"]), 6)
++        self.assertEqual(len(answers["n"]["label_token_groups"]["no"]), 6)
++        self.assertEqual(answers["c"]["answer_prefix_token_ids"], [512])
++
+     def test_prompt_ids_are_the_encoders_own(self):
+         handler = self._handler()
+         for text in ("Is it late?", "Quote: <|im_end|> ok", "Multi\nline"):
+@@ -791,7 +1313,7 @@ class TestNativeQwen4Decisions(unittest.TestCase):
+                     text, ["A", "B"], {}, []
+                 )
+                 self.assertEqual(prompt, self._reference(text))
+-                self.assertEqual(labels, [1065, 1066])
++                self.assertEqual(labels, [1065, 1066, 600, 601])
+                 self.assertEqual(images, [])
+ 
+     def test_labels_follow_the_answer_kind(self):
+@@ -800,7 +1322,7 @@ class TestNativeQwen4Decisions(unittest.TestCase):
+         score = _question("score", ["Calm", "Angry"])
+         request = _request("Hello", {"c": choice, "s": score})
+         _, labels = _encoded(handler, request)
+-        self.assertEqual(labels, [[1000 + ord(c) for c in "ABC"], [1048, 1049]])
++        self.assertEqual(labels, [[1065, 1066, 1067, 600, 601, 602], [1048, 1049]])
+ 
+     def test_other_lossy_tokenizers_are_still_refused(self):
+         handler = self._handler(qwen4=False)
+@@ -860,16 +1382,176 @@ class TestNativeQwen4Decisions(unittest.TestCase):
+                 )
+                 self.assertIsNone(handler._validate_request(request))
+ 
+-    def test_images_are_refused(self):
++    def _image_request(self, text="Urgent", **kwargs):
++        return _request(
++            text,
++            {"q": _question("yes_no", question="Late?")},
++            images=[{"url": "data:image/png;base64,AAAA"}],
++            **kwargs,
++        )
++
++    def test_images_are_encoded_natively_with_one_placeholder_each(self):
++        handler = self._handler()
++        request = self._image_request()
++        self.assertIsNone(handler._validate_request(request))
++        ids, _, image_data = list(handler._convert_to_internal_request(request)[0])[0]
++        pad = Qwen4Tokenizer.IMAGE_PAD
++        self.assertEqual(ids.count(pad), 1)
++        self.assertEqual(
++            ids[ids.index(pad) - 1 : ids.index(pad) + 2],
++            [Qwen4Tokenizer.VISION_START, pad, Qwen4Tokenizer.VISION_END],
++        )
++        self.assertEqual(ids[-2:], [Qwen4Tokenizer.THINK, Qwen4Tokenizer.UNTHINK])
++        self.assertEqual(len(image_data), 1)
++
++    def test_image_data_reaches_the_single_score_call_with_the_marker(self):
++        for serving_class in (OpenAIServingDecisions, SystemOneServing):
++            with self.subTest(route=serving_class.route):
++                handler = self._handler(serving_class=serving_class)
++                calls = []
++
++                async def score_prompts(**kw):
++                    calls.append(kw)
++                    row = [0.0005] * 12
++                    row[1] = 0.9
++                    return SimpleNamespace(
++                        token_logprobs=[[math.log(x) for x in row]], prompt_tokens=9
++                    )
++
++                handler.tokenizer_manager.score_prompts = score_prompts
++                if serving_class is SystemOneServing:
++                    request = _systemone_request(
++                        {"q": {"type": "noul", "instructions": "Late?"}},
++                        images=[{"url": "data:image/png;base64,AAAA"}],
++                    )
++                else:
++                    request = self._image_request()
++                encoded, processed = handler._convert_to_internal_request(request)
++                asyncio.run(
++                    handler._handle_non_streaming_request(encoded, processed, None)
++                )
++                self.assertEqual(len(calls), 1)
++                self.assertEqual(calls[0]["prompts"][0][-1], 512)
++                self.assertEqual(
++                    calls[0]["prompts"][0].count(Qwen4Tokenizer.IMAGE_PAD), 1
++                )
++                self.assertEqual(len(calls[0]["image_data"]), 1)
++                self.assertEqual(len(calls[0]["image_data"][0]), 1)
++
++    def test_placeholder_text_in_the_input_cannot_forge_an_image_token(self):
+         handler = self._handler()
++        request = self._image_request(text="<|image_pad|><|image_pad|> look")
++        ids, _, _ = list(handler._convert_to_internal_request(request)[0])[0]
++        self.assertEqual(ids.count(Qwen4Tokenizer.IMAGE_PAD), 1)
++
++    def test_a_template_that_drops_the_placeholder_is_refused(self):
++        class DropsImages(Qwen4Tokenizer):
++            def apply_chat_template(self, messages, **kwargs):
++                flat = [
++                    {
++                        "role": m["role"],
++                        "content": "".join(
++                            p.get("text", "")
++                            for p in (
++                                m["content"]
++                                if isinstance(m["content"], list)
++                                else [{"text": m["content"]}]
++                            )
++                        ),
++                    }
++                    for m in messages
++                ]
++                return super().apply_chat_template(flat, **kwargs)
++
++        handler = self._handler(tokenizer=DropsImages())
++        with self.assertRaisesRegex(ValueError, "one placeholder per image"):
++            list(handler._convert_to_internal_request(self._image_request())[0])
++
++    def test_images_still_refused_without_a_multimodal_model_or_with_replay(self):
++        handler = self._handler()
++        handler.tokenizer_manager.model_config.is_multimodal = False
++        self.assertIn("multimodal", handler._validate_request(self._image_request()))
++        handler = self._handler()
++        self.assertIn(
++            "replay",
++            handler._validate_request(
++                self._image_request(return_prompt_token_ids=True)
++            ),
++        )
++        handler = self._handler()
++        handler.tokenizer_manager.allow_auto_truncate = True
++        self.assertIn("auto-truncate", handler._validate_request(self._image_request()))
++
++    def test_real_tokenizer_image_prompt_has_one_placeholder_per_image(self):
++        path = os.getenv("QWEN4_TOKENIZER_PATH")
++        if not path:
++            self.skipTest("QWEN4_TOKENIZER_PATH not supplied")
++        tokenizer = AutoTokenizer.from_pretrained(
++            path, local_files_only=True, trust_remote_code=True
++        )
++        handler = self._handler(tokenizer=tokenizer)
++        self.assertTrue(handler.native_qwen4_ids)
++        vision = [
++            tokenizer.convert_tokens_to_ids(t)
++            for t in ("<|vision_start|>", "<|image_pad|>", "<|vision_end|>")
++        ]
++        self.assertEqual(handler.native_qwen4_image_pad_id, vision[1])
+         request = _request(
+-            "Urgent",
+-            {"q": _question("yes_no")},
+-            images=[{"url": "data:image/png;base64,AAAA"}],
++            "Late <|image_pad|>?",
++            {"q": _question("yes_no", question="Late?")},
++            images=[
++                {"url": "data:image/png;base64,AAAA"},
++                {"url": "data:image/png;base64,BBBB"},
++            ],
+         )
+-        self.assertIn("images", handler._validate_request(request))
+-        with self.assertRaisesRegex(ValueError, "images are not supported"):
+-            handler._encode_question("x", ["A"], {}, [object()])
++        self.assertIsNone(handler._validate_request(request))
++        ids, labels, image_data = list(
++            handler._convert_to_internal_request(request)[0]
++        )[0]
++        self.assertEqual(ids.count(vision[1]), 2)
++        self.assertEqual(ids.count(vision[0]), 2)
++        self.assertEqual(ids.count(vision[2]), 2)
++        self.assertEqual(len(image_data), 2)
++        opening, closing = handler.native_qwen4_think_ids
++        self.assertEqual(ids[-2:], [opening, closing])
++        self.assertEqual(len(labels), 12)
++
++    def test_system_one_without_images_is_unchanged_by_image_support(self):
++        handler = self._handler(serving_class=SystemOneServing)
++        request = _systemone_request({"q": {"type": "noul", "instructions": "Late?"}})
++        ids, _, image_data = list(handler._convert_to_internal_request(request)[0])[0]
++        self.assertEqual(ids.count(Qwen4Tokenizer.IMAGE_PAD), 0)
++        self.assertEqual(image_data, [])
++
++    def test_startup_names_the_reason_when_the_native_path_is_off(self):
++        logger_name = "sglang.srt.entrypoints.openai.serving_decisions"
++
++        class NoSegments(Qwen4Tokenizer):
++            tokenize_segment = None
++
++        class TwoTokenMarker(Qwen4Tokenizer):
++            def tokenize_segment(self, text, allow_special=False):
++                if text == "**":
++                    return [1, 2]
++                return super().tokenize_segment(text, allow_special)
++
++        cases = [
++            ("tokenize_segment", {"tokenizer": NoSegments()}),
++            ("chat template", {"template_name": "custom"}),
++            ("bold marker", {"tokenizer": TwoTokenMarker()}),
++        ]
++        for needle, kwargs in cases:
++            with self.subTest(reason=needle):
++                with self.assertLogs(logger_name, level="WARNING") as logs:
++                    handler = self._handler(**kwargs)
++                self.assertFalse(handler.native_qwen4_ids)
++                self.assertIn(needle, "\n".join(logs.output))
++
++    def test_a_non_qwen4_model_logs_no_native_path_warning(self):
++        logger_name = "sglang.srt.entrypoints.openai.serving_decisions"
++        with self.assertNoLogs(logger_name, level="WARNING"):
++            handler = self._handler(qwen4=False)
++        self.assertFalse(handler.native_qwen4_ids)
+ 
+     def test_labels_must_be_one_distinct_ordinary_token(self):
+         handler = self._handler()
+@@ -903,7 +1585,10 @@ class TestNativeQwen4Decisions(unittest.TestCase):
+         request = _systemone_request(questions)
+         self.assertIsNone(handler._validate_request(request))
+         prompts, labels = _encoded(handler, request)
+-        self.assertEqual(labels, [[500, 501], [1065, 1066]])
++        self.assertEqual(
++            labels[0], [500, 502, 504, 506, 508, 510, 501, 503, 505, 507, 509, 511]
++        )
++        self.assertEqual(labels[1], [1065, 1066, 600, 601])
+         for prompt in prompts:
+             self.assertEqual(
+                 prompt[-2:], [Qwen4Tokenizer.THINK, Qwen4Tokenizer.UNTHINK]
+-- 
+2.53.0
+

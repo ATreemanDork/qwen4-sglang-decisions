@@ -1,0 +1,28 @@
+{
+ "label_ids": {
+  "binary_yes": [
+   32,
+   33
+  ],
+  "binary_no": [
+   32,
+   33
+  ],
+  "choice": [
+   32,
+   33,
+   34
+  ],
+  "ordinal": [
+   32,
+   33,
+   34
+  ]
+ },
+ "boundary": {
+  "binary_yes": "verified",
+  "binary_no": "verified",
+  "choice": "verified",
+  "ordinal": "verified"
+ }
+}
