@@ -1,0 +1,10 @@
+{
+  "input": "Hi, I was charged twice for my March invoice and nobody has answered my last two emails. This is the third time I'm writing.",
+  "questions": [
+    {
+      "id": "is_complaint",
+      "type": "yes_no",
+      "question": "Is the customer complaining about something?"
+    }
+  ]
+}

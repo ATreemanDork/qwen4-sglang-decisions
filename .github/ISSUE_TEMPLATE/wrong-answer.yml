@@ -1,0 +1,23 @@
+name: A decision came back wrong or unstable
+description: Wrong answer, odd label_mass, or results that differ between runs
+labels: ["quality"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Read "How far to trust a number" in the README first. `label_mass` is a coverage check, not a confidence,
+        and repeat requests are not bit-identical (cold, cache hit and batched can differ by a few points).
+  - type: textarea
+    id: req
+    attributes: {label: The exact request body, render: json}
+    validations: {required: true}
+  - type: textarea
+    id: resp
+    attributes: {label: The response, and a second response if you repeated it, render: json}
+    validations: {required: true}
+  - type: textarea
+    id: env
+    attributes:
+      label: Environment
+      description: "Model and revision, GPU, TP, SGLang commit or image, your launch arguments, whether the radix cache is on. Do not paste tokens."
+    validations: {required: true}

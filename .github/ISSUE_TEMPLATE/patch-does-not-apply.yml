@@ -1,0 +1,20 @@
+name: Patch does not apply to my SGLang
+description: A patch fails on your checkout or image
+labels: ["port"]
+body:
+  - type: textarea
+    id: compat
+    attributes:
+      label: Output of scripts/check-compatibility.sh
+      description: Run `scripts/check-compatibility.sh /path/to/sglang --json` and paste the result.
+      render: json
+    validations: {required: true}
+  - type: input
+    id: commit
+    attributes: {label: Your SGLang commit or image digest}
+    validations: {required: true}
+  - type: textarea
+    id: err
+    attributes:
+      label: The error you got
+      description: Paste the failing hunk or the HTTP response.

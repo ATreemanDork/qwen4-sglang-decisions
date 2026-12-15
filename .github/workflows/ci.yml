@@ -1,0 +1,59 @@
+name: ci
+
+# Fast checks only. The model tests need the built image (a 40 GB base) and two small tokenizer downloads, so
+# they are not run here: run scripts/prepare-tests.sh and tests/run_tests.sh yourself (see README, "Check it").
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  patches:
+    name: patches apply to the pin and match patched-files
+    runs-on: ubuntu-latest
+    env:
+      PIN: 42783e2dfaafb7f53327d5e7b8edc7368d38147f
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch SGLang at the pin
+        run: |
+          git init -q sglang && cd sglang
+          git remote add origin https://github.com/sgl-project/sglang.git
+          git fetch -q --depth 1 origin "$PIN"
+          git checkout -q FETCH_HEAD
+      - name: pristine-at-pin matches upstream
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          while read -r f; do cmp "sglang/$f" "pristine-at-pin/$f"; done < <(cd pristine-at-pin && find . -type f | sed 's|^\./||')
+      - name: git am A then B
+        run: |
+          cd sglang
+          git -c user.name=ci -c user.email=ci@example.com am \
+            "$GITHUB_WORKSPACE"/patches/A-fix-refusal/*.patch "$GITHUB_WORKSPACE"/patches/B-quality/*.patch
+      - name: result equals patched-files, checksums hold
+        run: |
+          while read -r f; do cmp "sglang/$f" "patched-files/$f"; done < <(cd patched-files && find . -type f | sed 's|^\./||')
+          (cd patched-files && sha256sum -c ../SHA256SUMS.patched)
+      - name: compatibility script agrees
+        run: scripts/check-compatibility.sh "$GITHUB_WORKSPACE/sglang" --json | tee /dev/stderr | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["patch_a"]=="applies" and d["patch_b"]=="applies", d'
+
+  hygiene:
+    name: scripts compile, links resolve
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: for f in scripts/*.sh tests/run_tests.sh; do bash -n "$f"; done
+      - run: python3 -m py_compile bench/*.py examples/python/*.py scripts/*.py
+      - run: python3 scripts/check-docs.py
+      - name: example payloads are valid JSON with the keys the route needs
+        run: |
+          python3 - <<'PY'
+          import glob, json
+          for p in sorted(glob.glob("examples/payloads/*.json")):
+              d = json.load(open(p))
+              assert "input" in d and d["questions"], p
+              for q in d["questions"]:
+                  assert q["type"] in ("yes_no", "choice", "score") and q["id"] and q["question"], (p, q)
+          print("payloads ok")
+          PY

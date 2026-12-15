@@ -1,0 +1,15 @@
+{
+  "input": "Translate to French: good morning.",
+  "questions": [
+    {
+      "id": "refund",
+      "type": "yes_no",
+      "question": "Is the user asking for a refund?"
+    },
+    {
+      "id": "translation",
+      "type": "yes_no",
+      "question": "Is the user asking for a translation?"
+    }
+  ]
+}

@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: SGLang itself
+    url: https://github.com/sgl-project/sglang/issues
+    about: Problems with SGLang that are not caused by these patches belong upstream.

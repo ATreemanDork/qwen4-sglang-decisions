@@ -1,0 +1,19 @@
+{
+  "input": {
+    "query": "how tall is mount everest",
+    "passage": "Mount Everest rises 8,849 metres above sea level on the border of Nepal and China."
+  },
+  "questions": [
+    {
+      "id": "relevance",
+      "type": "score",
+      "question": "How well does the passage answer the query?",
+      "levels": [
+        "Not relevant: the passage does not address the query.",
+        "Related: same topic but does not answer it.",
+        "Highly relevant: substantially answers the query.",
+        "Perfect: a complete, direct answer."
+      ]
+    }
+  ]
+}

@@ -1,0 +1,28 @@
+{
+  "input": "Our staging cluster keeps restarting the payments pod every few minutes and the on-call page is firing. Can someone look?",
+  "questions": [
+    {
+      "id": "workflow",
+      "type": "choice",
+      "question": "Which workflow should this request start?",
+      "options": [
+        {
+          "name": "incident-response",
+          "description": "something in production or staging is broken right now"
+        },
+        {
+          "name": "feature-request",
+          "description": "someone wants new behavior"
+        },
+        {
+          "name": "access-request",
+          "description": "someone needs permissions or credentials"
+        },
+        {
+          "name": "question",
+          "description": "someone is asking how something works"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,17 @@
+name: drift
+
+# Does patch A still apply to upstream SGLang main? Red means "someone should port it", not "this repo is broken".
+
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+jobs:
+  main:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          git clone -q --depth 1 https://github.com/sgl-project/sglang.git sglang
+          scripts/check-compatibility.sh "$GITHUB_WORKSPACE/sglang"

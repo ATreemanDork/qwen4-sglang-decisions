@@ -1,0 +1,20 @@
+{
+  "input": "Book description: The Salt Roads is a collection of nine linked tales set across the Verrow Archipelago, a chain of floating islands where the tide is a living creature. Each tale follows a different ferry captain, and the stories can be read in any order.",
+  "questions": [
+    {
+      "id": "is_fiction",
+      "type": "yes_no",
+      "question": "Is this book fiction rather than non-fiction?"
+    },
+    {
+      "id": "multiple_stories",
+      "type": "yes_no",
+      "question": "Does the book contain multiple independent stories?"
+    },
+    {
+      "id": "invented_world",
+      "type": "yes_no",
+      "question": "Is the book set in an imaginary world that does not exist in reality?"
+    }
+  ]
+}

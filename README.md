@@ -1,19 +1,103 @@
 # qwen4-sglang-decisions
 
-Make SGLang's `/v1/decisions` and `/v1/systemone` routes work on Qwen4, and read their answers in the place
-Qwen4 actually writes them.
+Get typed answers (yes/no, pick-one, 0-to-N score) from a Qwen4 model served by SGLang, in one request,
+with the probabilities of each answer and a number that tells you how much of the model's next-token
+probability those answers cover.
 
-This is a working copy for anyone who needs it now. It is not upstream, it is not endorsed by the SGLang
-team, and it will go stale as SGLang moves. The repo is built so that you, or your own coding agent, can
-tell quickly whether it still applies to your SGLang and port it if not. Start with
-[AGENT_INSTRUCTIONS.md](AGENT_INSTRUCTIONS.md).
+On a recent SGLang build, `/v1/decisions` and `/v1/systemone` refuse every Qwen4 request. This repo is two
+patches that make them work, a Docker recipe, the tests, and the measurements behind them. It is a working
+copy for anyone who needs it now: not upstream, not endorsed by the SGLang team, and it will go stale as
+SGLang moves ([check whether it still applies to yours](#does-it-apply-to-your-sglang)).
+
+## What a call looks like
+
+Ask a question about a piece of text, get probabilities back. One request, no parsing of generated text:
+
+    curl -s http://127.0.0.1:8000/v1/decisions -H 'Content-Type: application/json' -d '{
+      "input": "I was charged twice for my March invoice and nobody has answered my emails.",
+      "questions": [{"id": "is_complaint", "type": "yes_no",
+                     "question": "Is the customer complaining about something?"}]}'
+
+returns, trimmed (one real run; the exact digits vary a little between runs):
+
+    {"answers": {"is_complaint": {"type": "yes_no",
+        "probabilities": {"yes": 0.999, "no": 0.001}, "label_mass": 0.9998}}, ...}
+
+`probabilities` is how the model splits its answer between the labels. `label_mass` is how much of its
+next-token probability the labels account for (more below). The three question types:
+
+- `yes_no`: two labels.
+- `choice`: you give names (and optional descriptions); you get a probability per name. Good for routing and
+  classification.
+- `score`: you give ordered level descriptions; you get a probability per level and an expected score.
+
+Several questions about the same text can go in one request. Images can be attached.
+
+## Try it
+
+1. **Run a server with the patches.** The minimal launch is [docker/compose.yml](docker/compose.yml)
+   (one GPU, port 8000, served name `Qwen4`; it has not been launched yet, see its header). Build the image
+   first: `docker build -f docker/Dockerfile -t qwen4-sglang-decisions .`. The exact launch the benchmark
+   numbers came from is [docker/compose.benchmark.yml](docker/compose.benchmark.yml); do not start there.
+2. **Send the example payloads.** They are in [examples/payloads/](examples/payloads/):
+
+        examples/python/decide.py examples/payloads/*.json --url http://127.0.0.1:8000
+
+   The client uses only the Python standard library. Each payload is also a plain `curl -d @file`.
+
+## Examples
+
+Real output from the benchmark server (`RadixArk/Qwen4-35B-A3B-NVFP4`, this repo's patched image), one run.
+Your digits will differ in the third decimal, and sometimes more, see "How far to trust a number".
+
+| payload | what it shows | result |
+|---|---|---|
+| `01-yes-no` | one yes/no question | yes 0.998, `label_mass` 0.9999 |
+| `02-choice` | route a support message to a team | `account` 1.000, `label_mass` 1.0000 |
+| `03-score` | rate a passage against a query, four levels | score 2.993, `label_mass` 0.9952 |
+| `04-routing` | pick the workflow for an ops request | `incident-response` 1.000 |
+| `05-multiple-questions` | three questions about one text | yes 0.992, yes 0.915, yes 0.998 |
+| `06-image` | a question about an attached image (a plain red square) | yes 0.818, `label_mass` 0.9310 |
+| `07-label-mass-low` | what a low `label_mass` looks like | refund: yes 0.771, `label_mass` **0.0353** |
+| `07-label-mass-high-but-wrong` | a nonsense question that still has a high `label_mass` | planet: jupiter 0.721, `label_mass` 0.9957 |
+
+The last two are there on purpose. They show the two things `label_mass` does not tell you.
+
+## How far to trust a number
+
+- **`label_mass` is a coverage check, not a confidence.** Near 1 means the answer labels cover what the model
+  would write next. It says nothing about whether the answer is right: example `07-label-mass-high-but-wrong`
+  asks which planet a recipe is about and gets `label_mass` 0.9957. A low value means the model wanted to
+  write something other than a label (example `07-label-mass-low`: asked whether a translation request is a
+  refund request, only 3.5% of the mass lands on yes/no). The server never refuses on `label_mass`; you pick
+  the threshold. Details and two real low-mass items: [docs/LIMITS.md](docs/LIMITS.md).
+- **It is conditional.** The labels are read at the position after the model opens its answer with a bold
+  marker (`**`), which Qwen4 does often. On HateCheck that read was the better classifier, on two other sets
+  it was equal or better; the measurement is in [docs/LIMITS.md](docs/LIMITS.md).
+- **Repeat requests are not bit-identical.** The same request can differ a few points between a cold request,
+  a cache hit and a batched one (SGLang documents this for hybrid models). Example `07` on one recipe gave
+  jupiter 0.84 and then 0.56 on an identical repeat. A cold request repeats exactly.
+- **Wording matters a lot.** A reworded version of one of my own questions moved a yes probability from
+  0.245 to 0.995 on the same text. Test your phrasing on real examples before relying on it.
+- **Text and images only; thinking is off and fixed** (a request that turns it on gets a 400). One image
+  case is untested (an image whose expanded size exceeds the input limit); see LIMITS.
+
+## Does it apply to your SGLang?
+
+    scripts/check-compatibility.sh /path/to/sglang --server http://127.0.0.1:8000
+
+is read-only (your checkout is copied, never edited). It reports whether the patches still apply to your
+checkout, which of the four touched files changed since the pin, and whether your server refuses the request
+(the symptom patch A fixes). Add `--json` for tools. As of 2026-12-15, patch A applies to the pin
+(`42783e2df`) and does **not** apply cleanly to upstream `main` at `b882a9c8`, where `serving_decisions.py` has
+moved by 11 lines; the refusal guard it removes is still there. If yours has moved too, give your coding
+agent [AGENT_INSTRUCTIONS.md](AGENT_INSTRUCTIONS.md).
 
 Tested on: `RadixArk/Qwen4-35B-A3B-NVFP4`, TP=1, one NVIDIA RTX PRO 6000 Blackwell Max-Q (97,887 MiB, 300 W)
 that the server had to itself, thinking off, SGLang `42783e2df` (nightly 2026-12-14), amd64. The host had two
-other GPUs in use by other services, so it was not idle; speed numbers come from a server that reported 0 running
-and 0 queued requests at the start of each run. Nothing else has been tried. The exact launch (`docker/compose.benchmark.yml`),
-hardware, versions and what else was running are in [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md); the commands to
-repeat the measurements are in [docs/REPRODUCE.md](docs/REPRODUCE.md).
+other GPUs in use by other services, so it was not idle. Nothing else has been tried. Hardware, versions and
+load: [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md); commands to repeat the measurements:
+[docs/REPRODUCE.md](docs/REPRODUCE.md).
 
 ## The two patches
 
@@ -98,73 +182,20 @@ Live, against a running server (a real response from the patched image):
 returned `score` 2.9986, `probabilities` {"0": 2.3e-05, "1": 6.6e-05, "2": 0.00117, "3": 0.99874} and
 `x_label_mass` 0.9996. A healthy answer has `x_label_mass` near 1.
 
-## Limits you should know before relying on this
+## Limits, in short
 
-- **Variance.** Answers are not bit-stable across a cold request, an immediate repeat (radix-cache hit) and a
-  batched request. This is hybrid-model behavior that SGLang documents, and it shows on stock Qwen3.8 as
-  well. Per item, the standard deviation of the winner's probability across those four states averages 3.5 to
-  6.1 percentage points on Qwen4 (RMS 6.5 to 8.2), concentrated on low-confidence items. Accuracy across the
-  four states is stable to 0.2 to 0.4 points. Cold requests repeat exactly. Details and the Qwen3.8 comparison
-  are in [docs/RESULTS.md](docs/RESULTS.md). Disabling the radix cache removes it, and also removes the cache.
-- **Quality is a patch, not tuning.** On the full sets (single pass): HateCheck 91.4%, BANKING77 79.2%, TREC
-  nearest-tier 43.9%. Stock Qwen3.8-27B on the same code path scores 92.8%, 80.6% and 48.0%. The hosted JEV
-  service scores 98.1%, 81.3% and 47.2% on the same packages (aggregates only, in `docs/RESULTS.md`).
-- **Two test-only environment variables, left in on purpose.** They exist so the tests can run offline against
-  tokenizers you already have cached, and they are used for testing only. Neither is read by the production
-  files or the image. Once testing is finished and your patched image is ready for deployment you can remove
-  them (and unset them in your test runner) if you like; nothing else depends on them.
-  - `DECISIONS_TEST_TOKENIZER` in `test_serving_decisions.py` (added by the B patch) replaces the hard-coded
-    `TOKENIZER = "Qwen/Qwen3.5-35B-A3B"`. To remove it, restore that line.
-  - `QWEN4_TOKENIZER_PATH` (also added to the test file by the B patch; the two real-Qwen4-tokenizer tests
-    skip without it) points at a local copy of the stock Qwen4 tokenizer files. `tests/run_tests.sh` sets it.
+The full text, with numbers, is in [docs/LIMITS.md](docs/LIMITS.md).
 
-  Neither is part of anything proposed to SGLang.
-- **Thinking is off and fixed.** A request that turns it on gets a 400.
-- **Text and images only.** Everything else keeps the original refusal.
-- **Design question B: reading after `**` is not the model's ordinary first-token answer, and it measures
-  better.** The patched read is conditional on the model opening with `**`. I compared it with the direct
-  first-token read (the labels at the first answer position, with `**` ignored) on the same prompts, both
-  cold, single requests, on the full sets:
-
-  | set (items) | accuracy, direct read | accuracy, after `**` | winner differs | after right / direct right / neither | sign test |
-  |---|---|---|---|---|---|
-  | HateCheck (3,728) | 81.0% | 91.4% | 463 (12.4%) | 424 / 39 / 0 | p < 1e-80 |
-  | BANKING77 (3,080) | 76.2% | 77.5% | 227 (7.4%) | 97 / 57 / 73 | p = 0.002 |
-  | TREC (1,600) | 43.9% | 44.5% | 178 (11.1%) | 68 / 59 / 51 | p = 0.48 (no difference) |
-
-  The two reads pick a different answer on 7 to 12% of items on every set, including TREC where `**` holds only
-  1.2% of the first-token mass, so this is not just recovered mass. After `**` is better on HateCheck and
-  BANKING77 and indistinguishable on TREC. I did not test a mixture of the two reads; given these numbers I do
-  not expect it to help. Accuracy here is top label against gold on my own reads, so it differs slightly from
-  the typed-route figures in `docs/RESULTS.md`. Treat the result as "what the model says after it opens with
-  `**`". Per-item data: `results/bold_compare_*_9255.jsonl`; reproduce with `bench/bold_compare.py` and
-  `bench/analyze_bold_compare.py`. One model, one server, one run.
-- **What `label_mass` means.** It is the probability mass on the answer labels at the position after the forced
-  `**`, so it is conditional on that prefix. It says the labels cover what the model would write next if it
-  opened that way. It is not a calibrated confidence, and it is not the chance the model takes that path. The
-  server never refuses on it; the consumer sets the threshold. Mean 1.0000 on HateCheck, 0.9993 on BANKING77,
-  0.9939 on TREC. Only 2 of 3,080 BANKING77 items and 21 of 1,600 TREC items fall under 0.9. Two real low-mass
-  items, on opposite sides:
-  - TREC `trec-score-v0:183378:3093217`: `label_mass` 0.49, yet the model puts 0.9998 of its first-token mass
-    directly on the labels and 0.0001 on `**`. The low mass comes from reading a path the model almost never
-    takes, so it says little about how sure the model is of its direct answer. I did not check this item's
-    answer against gold.
-  - BANKING77 `banking77-choice-v0:test:1683`: `label_mass` 0.18 after `**`, with `**` holding 0.9999 of the
-    first-token mass and the direct labels 0.0. Here the model really does open with `**` and then writes
-    something other than a label, so 82% of the next-token mass is off the labels. Treat the answer as weak.
-
-  Read `label_mass` as a coverage check on the answer. Do not read a high value as high confidence in the
-  answer. If you act on a low value, look at the item first.
-- **Oversized images: not tested.** The prompt length check runs while each image is still one placeholder
-  token, before the multimodal processor expands it. I have not tested an image request whose expanded size
-  exceeds the server's input limit, and I do not know what the server does downstream (reject, truncate or
-  fail). Until that is tested, treat the pre-expansion check as the only guard and keep images small. The
-  image tests cover red and blue images, two images, and a refused replay, not this case.
-- **Speed** on this setup (DFLASH speculative decoding on): about 200 tok/s for one stream, 1,360 tok/s at 16
-  streams; a decision call takes 83 ms alone and stays under 200 ms at 16 in flight on short prompts.
-  BANKING77's 1,263-token prompts saturate near 17 decisions a second.
-- **Conflicts.** SGLang #57851 (open at the time of writing) edits the same function region for yes/no label
-  variants and will conflict with B.
+- Answers are not bit-stable across cold, cache-hit and batched requests (3.5 to 6.1 points of spread per item
+  on Qwen4, mostly on low-confidence items; accuracy is stable to 0.2 to 0.4).
+- Quality is a patch, not tuning: HateCheck 91.4%, BANKING77 79.2%, TREC nearest-tier 43.9% on single passes.
+  Stock Qwen3.8-27B on the same code path scores 92.8%, 80.6% and 48.0%.
+- Reading after `**` is a design choice, not the model's ordinary first-token answer. LIMITS has the
+  measured comparison.
+- `label_mass` is conditional on that prefix and is not a calibrated confidence.
+- Test-only environment variables (`DECISIONS_TEST_TOKENIZER`, `QWEN4_TOKENIZER_PATH`) are left in on purpose;
+  neither is read by the production files.
+- Oversized images are untested. SGLang #57851 edits the same region as patch B and will conflict with it.
 
 ## Layout
 
@@ -181,6 +212,10 @@ returned `score` 2.9986, `probabilities` {"0": 2.3e-05, "1": 6.6e-05, "2": 0.001
     docs/RESULTS.md         numbers, protocol, caveats
     docs/ENVIRONMENT.md     hardware, versions, launch arguments, what else was running
     docs/REPRODUCE.md       exact commands for the benchmark scripts, in order
+    docs/LIMITS.md          variance, the design question behind patch B, label_mass, untested cases
+    examples/               request payloads and a standard-library client (see "Examples")
+    scripts/check-compatibility.sh   do the patches still apply to your SGLang? (--json for tools)
+    .github/                CI checks and issue templates
 
 The benchmark scripts need an external harness (`JEV_BENCH`) for the datasets and request rendering, which is
 not included. Set `SGLANG_HOST` / `SGLANG_PORT` for your server. [docs/REPRODUCE.md](docs/REPRODUCE.md) gives the

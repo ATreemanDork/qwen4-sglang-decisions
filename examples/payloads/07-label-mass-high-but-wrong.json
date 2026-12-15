@@ -1,0 +1,21 @@
+{
+  "input": "Add two cups of flour, one egg and a pinch of salt, then knead for ten minutes.",
+  "questions": [
+    {
+      "id": "planet",
+      "type": "choice",
+      "question": "Which planet is this text about?",
+      "options": [
+        {
+          "name": "mars"
+        },
+        {
+          "name": "venus"
+        },
+        {
+          "name": "jupiter"
+        }
+      ]
+    }
+  ]
+}
