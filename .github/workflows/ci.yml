@@ -26,6 +26,8 @@ jobs:
         run: |
           cd "$GITHUB_WORKSPACE"
           while read -r f; do cmp "sglang/$f" "pristine-at-pin/$f"; done < <(cd pristine-at-pin && find . -type f | sed 's|^\./||')
+      - name: compatibility script agrees (run on the unpatched checkout, before git am)
+        run: scripts/check-compatibility.sh "$GITHUB_WORKSPACE/sglang" --json | tee /dev/stderr | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["patch_a"]=="applies" and d["patch_b"]=="applies", d'
       - name: git am A then B
         run: |
           cd sglang
@@ -35,8 +37,6 @@ jobs:
         run: |
           while read -r f; do cmp "sglang/$f" "patched-files/$f"; done < <(cd patched-files && find . -type f | sed 's|^\./||')
           (cd patched-files && sha256sum -c ../SHA256SUMS.patched)
-      - name: compatibility script agrees
-        run: scripts/check-compatibility.sh "$GITHUB_WORKSPACE/sglang" --json | tee /dev/stderr | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["patch_a"]=="applies" and d["patch_b"]=="applies", d'
 
   hygiene:
     name: scripts compile, links resolve
